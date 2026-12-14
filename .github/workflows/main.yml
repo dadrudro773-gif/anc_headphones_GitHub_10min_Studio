@@ -1,0 +1,105 @@
+name: Render 10-Min Realistic 3D Explainer (16x Parallel Matrix)
+
+on:
+  workflow_dispatch:
+    inputs:
+      scale:
+        description: 'Render scale: 1 (full 1080p), 0.75 (2x faster + 1080p Lanczos upscale), 0.5 (fast draft)'
+        default: '0.75'
+        required: true
+      motion_blur:
+        description: '0 = off (2x faster on CPU runners, recommended), 1 = on'
+        default: '0'
+        required: true
+
+jobs:
+  render_chunks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Auto-Unzip Project Package (if uploaded as ZIP)
+        run: |
+          if ls *.zip 1> /dev/null 2>&1; then
+            ZIP_FILE=$(ls *.zip | head -n 1)
+            echo "Auto-unzipping $ZIP_FILE ..."
+            unzip -o "$ZIP_FILE" -x ".github/*"
+          fi
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Engine Dependencies
+        working-directory: engine
+        run: npm install --no-audit --no-fund
+
+      - name: Render Chunk ${{ matrix.chunk }}/16
+        run: |
+          CID=$(printf "%02d" ${{ matrix.chunk }})
+          node engine/render.js project             --chunk ${{ matrix.chunk }}/16             --scale ${{ inputs.scale }}             --upscale1080             --query "mb=${{ inputs.motion_blur }}"             --out chunk_${CID}.mp4
+
+      - name: Upload Chunk ${{ matrix.chunk }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: r3d-chunk-${{ matrix.chunk }}
+          path: |
+            project/build/chunk_*.mp4
+            project/build/info.json
+
+  merge_and_master:
+    needs: render_chunks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Auto-Unzip Project Package (if uploaded as ZIP)
+        run: |
+          if ls *.zip 1> /dev/null 2>&1; then
+            ZIP_FILE=$(ls *.zip | head -n 1)
+            unzip -o "$ZIP_FILE" -x ".github/*"
+          fi
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Download All 16 Chunks
+        uses: actions/download-artifact@v4
+        with:
+          path: chunks
+
+      - name: Merge 16 Chunks Losslessly
+        run: |
+          mkdir -p project/build
+          cp chunks/r3d-chunk-1/info.json project/build/info.json
+          for i in $(seq 1 16); do
+            CID=$(printf "%02d" $i)
+            echo "file '$PWD/chunks/r3d-chunk-$i/chunk_${CID}.mp4'" >> list.txt
+          done
+          ffmpeg -y -f concat -safe 0 -i list.txt -c:v copy project/build/video.mp4
+
+      - name: Mix Voiceover + SFX + Music (-14 LUFS)
+        run: node engine/audio.js project
+
+      - name: Upload Final 1080p MP4
+        uses: actions/upload-artifact@v4
+        with:
+          name: Realistic-3D-Explainer-1080p-MP4
+          path: project/final.mp4
